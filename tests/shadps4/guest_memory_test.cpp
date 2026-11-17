@@ -813,6 +813,59 @@ struct NoLeakCheck {
 #endif
 };
 
+// The vertex binding syncs only the vertices a draw fetches (#531): ObtainBufferSyncing copies
+// the CPU modified pages of its sync range and leaves the rest of the region CPU modified, for
+// the draw that reads them later. The region is bound whole.
+TEST(GuestMemory, APartialSyncLeavesTheRestCpuModified) {
+    if (const std::string reason = no_vulkan_reason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    {
+        Gpu gpu;
+        Direct d(64 / pages_per_kernel_page);
+        char* const base = in_one_region(d, 32);
+        const VAddr start = addr(base);
+        auto& buffers = gpu.rasterizer.GetBufferCache();
+        // As in ACpuWriteKeepsWhatTheGpuWroteOnThePage: lavapipe has no sparse buffer of 4 GiB.
+        const VideoCore::Buffer* buffer = nullptr;
+        u64 offset = 0;
+        try {
+            [[maybe_unused]] const NoLeakCheck no_leak_check;
+            std::tie(buffer, offset) = buffers.ObtainBufferSyncing(start, 32 * tp, start, 32 * tp);
+        } catch (const std::exception& e) {
+            if (std::string(e.what()).find("ErrorOutOfDeviceMemory") == std::string::npos) {
+                throw;
+            }
+            d.unmap();
+            GTEST_SKIP() << "no sparse buffer of the buffer cache on this device: " << e.what();
+        }
+        EXPECT_EQ(offset, buffer->Offset(start));
+        EXPECT_FALSE(gpu.tracker().IsRegionCpuModified(start, 32 * tp));
+        // The guest writes the 32 pages: each fault marks a run of 16 pages CPU modified.
+        for (u64 page = 0; page < 32; ++page) {
+            static_cast<volatile char*>(base)[page * tp] = 'v';
+        }
+        EXPECT_TRUE(gpu.tracker().IsRegionCpuModified(start, 32 * tp));
+
+        // A sync range inside page 8 to the middle of page 10 copies those three pages.
+        {
+            [[maybe_unused]] const NoLeakCheck no_leak_check;
+            const auto [again, again_offset] =
+                buffers.ObtainBufferSyncing(start, 32 * tp, start + 8 * tp + 100, 2 * tp);
+            EXPECT_EQ(again, buffer);
+            EXPECT_EQ(again_offset, offset);
+        }
+        for (u64 page = 0; page < 32; ++page) {
+            const bool synced = page >= 8 && page <= 10;
+            EXPECT_EQ(gpu.tracker().IsRegionCpuModified(start + page * tp, tp), !synced) << page;
+        }
+        // A later sync of the whole region copies the rest.
+        EXPECT_EQ(gpu.sync(start, 32 * tp).size(), 2u);
+        EXPECT_FALSE(gpu.tracker().IsRegionCpuModified(start, 32 * tp));
+        d.unmap();
+    }
+}
+
 // What the GPU wrote on a page reaches guest memory before the CPU writes elsewhere on that page,
 // so the upload after the write keeps it (#537: a vertex buffer the GPU wrote lost its vertices
 // that way after a respawn). That holds for a guest write that faults, for a system call that

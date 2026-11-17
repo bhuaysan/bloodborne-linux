@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <imgui.h>
@@ -292,4 +294,50 @@ TEST(VideoCore, PipelineCacheSurvivesDamageAndOldVersions) {
     }
     EXPECT_EQ(run(schema + 1), 0u);
     fs::remove_all(dir);
+}
+
+// The vertex binding syncs only the vertices a direct draw fetches (#531). The index scan gives
+// the lowest and highest index that fetches a vertex: Vulkan's restart index (all ones of the
+// type) fetches none while primitive restart is on, and is an index like any other otherwise.
+TEST(VideoCore, IndexScanSkipsOnlyTheRestartIndex) {
+    using Bounds = std::pair<s64, s64>;
+    const std::vector<u16> short_indices = {7, 0xffff, 3, 9, 0xffff};
+    const auto* shorts = reinterpret_cast<const u8*>(short_indices.data());
+    EXPECT_EQ(Vulkan::ScanIndexBounds(shorts, 5, true, true), Bounds(3, 9));
+    EXPECT_EQ(Vulkan::ScanIndexBounds(shorts, 5, true, false), Bounds(3, 0xffff));
+    EXPECT_EQ(Vulkan::ScanIndexBounds(shorts, 1, true, true), Bounds(7, 7));
+
+    // 0xffff is no restart index for 32-bit indices.
+    const std::vector<u32> long_indices = {0xffff, 0xffffffff, 0x10000};
+    const auto* longs = reinterpret_cast<const u8*>(long_indices.data());
+    EXPECT_EQ(Vulkan::ScanIndexBounds(longs, 3, false, true), Bounds(0xffff, 0x10000));
+    EXPECT_EQ(Vulkan::ScanIndexBounds(longs, 3, false, false),
+              Bounds(0xffff, 0xffffffff));
+
+    // Only restarts, or no index at all: no vertex (low above high).
+    const std::vector<u16> restarts = {0xffff, 0xffff};
+    const auto none = Vulkan::ScanIndexBounds(reinterpret_cast<const u8*>(restarts.data()), 2,
+                                              true, true);
+    EXPECT_GT(none.first, none.second);
+    const auto empty = Vulkan::ScanIndexBounds(shorts, 0, true, false);
+    EXPECT_GT(empty.first, empty.second);
+}
+
+// The bytes of a vertex buffer that the fetch indices first..last read: from first * stride to
+// 16 bytes (the largest attribute) or a stride past last * stride, inside the buffer.
+TEST(VideoCore, FetchedBytesCoverTheIndicesInsideTheBuffer) {
+    using Range = std::pair<u64, u64>;
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, 10, 19), Range(320, 640));
+    EXPECT_EQ(Vulkan::FetchedBytes(12, 12 * 100, 10, 19), Range(120, 12 * 19 + 16));
+    // Clamped to the buffer, and a first index below 0 (a negative vertexOffset) starts at 0.
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, 90, 200), Range(32 * 90, 32 * 100));
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, -5, 1), Range(0, 64));
+    EXPECT_EQ(Vulkan::FetchedBytes(12, 12 * 100, 99, 99), Range(12 * 99, 12 * 100));
+    // Stride 0 reads the same element for every index: the buffer whole.
+    EXPECT_EQ(Vulkan::FetchedBytes(0, 48, 1000, 2000), Range(0, 48));
+    // No index, or every index past the end: no byte.
+    const auto none = Range(0, 0);
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, 5, 4), none);
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, 100, 120), none);
+    EXPECT_EQ(Vulkan::FetchedBytes(32, 32 * 100, -10, -1), none);
 }

@@ -451,6 +451,46 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     return true;
 }
 
+template <typename T>
+static std::pair<s64, s64> ScanIndices(const T* indices, u64 count, bool restart) {
+    constexpr T restart_index = std::numeric_limits<T>::max();
+    T low = restart_index;
+    T high = 0;
+    bool fetches = false;
+    for (u64 i = 0; i < count; ++i) {
+        const T index = indices[i];
+        if (restart && index == restart_index) {
+            continue;
+        }
+        low = std::min(low, index);
+        high = std::max(high, index);
+        fetches = true;
+    }
+    if (!fetches) {
+        return {1, 0};
+    }
+    return {low, high};
+}
+
+std::pair<s64, s64> ScanIndexBounds(const u8* indices, u64 count, bool is_index16, bool restart) {
+    return is_index16 ? ScanIndices(reinterpret_cast<const u16*>(indices), count, restart)
+                      : ScanIndices(reinterpret_cast<const u32*>(indices), count, restart);
+}
+
+std::pair<u64, u64> FetchedBytes(u64 stride, u64 size, s64 first, s64 last) {
+    if (stride == 0) {
+        return {0, size};
+    }
+    first = std::max<s64>(first, 0);
+    if (last < first) {
+        return {0, 0};
+    }
+    // An attribute reads at most 16 bytes at index * stride.
+    const u64 begin = std::min(u64(first) * stride, size);
+    const u64 end = std::min(u64(last) * stride + std::max<u64>(stride, 16), size);
+    return begin < end ? std::pair{begin, end} : std::pair<u64, u64>{0, 0};
+}
+
 // Ours (#531): a draw that reads a few vertices of a large vertex buffer would otherwise copy
 // every CPU-modified page of the buffer's V# range.
 std::optional<Rasterizer::FetchBounds> Rasterizer::GetFetchBounds(const DirectDraw& draw) {
@@ -486,30 +526,8 @@ std::optional<Rasterizer::FetchBounds> Rasterizer::GetFetchBounds(const DirectDr
 
     index_scratch.resize(count * index_size);
     memory.CopySparseMemory(index_address, index_scratch.data(), index_scratch.size());
-    // Vulkan's restart index is all ones of the index type, and a restart fetches no vertex.
-    const bool restart = IsPrimitiveRestartEnabled();
-    const auto scan = [&]<typename T>() -> std::pair<s64, s64> {
-        const T* indices = reinterpret_cast<const T*>(index_scratch.data());
-        constexpr T restart_index = std::numeric_limits<T>::max();
-        T low = restart_index;
-        T high = 0;
-        bool fetches = false;
-        for (u64 i = 0; i < count; ++i) {
-            const T index = indices[i];
-            if (restart && index == restart_index) {
-                continue;
-            }
-            low = std::min(low, index);
-            high = std::max(high, index);
-            fetches = true;
-        }
-        if (!fetches) {
-            return {1, 0};
-        }
-        return {low, high};
-    };
-    const auto [low, high] = is_index16 ? scan.template operator()<u16>()
-                                        : scan.template operator()<u32>();
+    const auto [low, high] = ScanIndexBounds(index_scratch.data(), count, is_index16,
+                                             IsPrimitiveRestartEnabled());
     // vkCmdDrawIndexed's vertexOffset is signed.
     const s64 vertex_offset = s32(draw.vertex_offset);
     bounds.first_vertex = low + vertex_offset;
@@ -587,28 +605,18 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const Direc
                 buffer.base_address >= range.end_address || buffer.GetSize() == 0) {
                 continue;
             }
-            const u64 stride = buffer.GetStride();
-            const u64 buffer_size = buffer.GetSize();
-            u64 first_byte = 0;
-            u64 end_byte = buffer_size;
-            if (stride != 0) {
-                const bool per_instance =
-                    bindings[i].inputRate == vk::VertexInputRate::eInstance;
-                const s64 first = std::max<s64>(
-                    per_instance ? bounds->first_instance : bounds->first_vertex, 0);
-                const s64 last = per_instance ? bounds->last_instance : bounds->last_vertex;
-                if (last < first) {
-                    continue;
-                }
-                // An attribute reads at most 16 bytes at index * stride.
-                first_byte = std::min(u64(first) * stride, buffer_size);
-                end_byte = std::min(u64(last) * stride + std::max<u64>(stride, 16), buffer_size);
-            }
+            const bool per_instance = bindings[i].inputRate == vk::VertexInputRate::eInstance;
+            const auto [first_byte, end_byte] = FetchedBytes(
+                buffer.GetStride(), buffer.GetSize(),
+                per_instance ? bounds->first_instance : bounds->first_vertex,
+                per_instance ? bounds->last_instance : bounds->last_vertex);
             if (first_byte < end_byte) {
                 begin = std::min(begin, buffer.base_address + first_byte);
                 end = std::max(end, buffer.base_address + end_byte);
             }
         }
+        // A V# range past a clamped end reads nothing that is synced.
+        begin = std::min(begin, range.base_address + size);
         end = std::min(end, range.base_address + size);
         return {begin, std::max(begin, end)};
     };

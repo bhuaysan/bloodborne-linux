@@ -29,6 +29,14 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 
+// Ours (#531): the lowest and highest of `count` indices (u16 or u32) that fetch a vertex; with
+// `restart`, all ones is Vulkan's restart index and fetches none. Gives low > high for none.
+std::pair<s64, s64> ScanIndexBounds(const u8* indices, u64 count, bool is_index16, bool restart);
+
+// Ours (#531): the bytes [begin, end) of a vertex buffer of `size` bytes and `stride` (0 reads
+// it whole) that the fetch indices first..last read; begin == end for none.
+std::pair<u64, u64> FetchedBytes(u64 stride, u64 size, s64 first, s64 last);
+
 class Rasterizer {
 public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
