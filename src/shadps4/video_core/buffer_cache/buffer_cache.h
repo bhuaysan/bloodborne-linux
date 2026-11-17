@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Source: shadPS4 src/video_core/buffer_cache/buffer_cache.h @11557f2eb60b3b00712c8887c30852de7615d6df
-// Changed for bloodborne-linux, 2026-11-16
+// Changed for bloodborne-linux, 2026-11-17
 // License texts: third_party/shadps4/LICENSES/
 
 #pragma once
@@ -54,9 +54,11 @@ class BufferCache {
     static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
     static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
-    static constexpr u64 STREAM_THRESHOLD = 16_KB;
 
 public:
+    // Ours (#531): public for the vertex binding's choice of ObtainBufferSyncing.
+    static constexpr u64 STREAM_THRESHOLD = 16_KB;
+
     explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
                          Vulkan::Runtime& runtime, AmdGpu::Liverpool* liverpool,
                          TextureCache& texture_cache, PageManager& tracker,
@@ -121,6 +123,14 @@ public:
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
         VAddr device_addr, u32 size, ObtainBufferFlags flags = ObtainBufferFlags::None);
+
+    /// Ours (#531): a read-only buffer for the region whose copy of CPU-modified guest memory
+    /// covers only [sync_addr, sync_addr + sync_size), which lies inside the region. The rest
+    /// stays CPU-modified until a later use syncs it. A region small enough for the stream
+    /// buffer is copied whole, as ObtainBuffer does.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferSyncing(VAddr device_addr, u32 size,
+                                                                    VAddr sync_addr,
+                                                                    u32 sync_size);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);

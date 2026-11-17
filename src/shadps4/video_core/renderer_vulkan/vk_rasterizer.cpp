@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Source: shadPS4 src/video_core/renderer_vulkan/vk_rasterizer.cpp @11557f2eb60b3b00712c8887c30852de7615d6df
-// Changed for bloodborne-linux, 2026-11-16
+// Changed for bloodborne-linux, 2026-11-17
 // License texts: third_party/shadps4/LICENSES/
 
 #include "core/gpu_stats.h"
@@ -200,7 +200,17 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     const auto state = BeginRendering(pipeline);
 
-    BindVertexBuffers(pipeline);
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& fetch_shader = pipeline->GetFetchShader();
+    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+
+    const DirectDraw direct_draw = {
+        .is_indexed = is_indexed,
+        .index_offset = index_offset,
+        .vertex_offset = vertex_offset,
+        .instance_offset = instance_offset,
+    };
+    BindVertexBuffers(pipeline, &direct_draw);
     if (is_indexed) {
         BindIndexBuffer(index_offset);
     }
@@ -215,10 +225,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
-
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-    const auto& fetch_shader = pipeline->GetFetchShader();
-    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
@@ -445,7 +451,73 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     return true;
 }
 
-void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+// Ours (#531): a draw that reads a few vertices of a large vertex buffer would otherwise copy
+// every CPU-modified page of the buffer's V# range.
+std::optional<Rasterizer::FetchBounds> Rasterizer::GetFetchBounds(const DirectDraw& draw) {
+    const auto& regs = liverpool->regs;
+    const u32 num_vertices = regs.num_indices;
+    const u32 num_instances = regs.num_instances.NumInstances();
+    // The instance-rate fetch index is firstInstance + (instance - firstInstance) / divisor, or
+    // firstInstance for a divisor of 0, so it stays inside these bounds for every divisor.
+    FetchBounds bounds = {
+        .first_vertex = s64(draw.vertex_offset),
+        .last_vertex = s64(draw.vertex_offset) + s64(num_vertices) - 1,
+        .first_instance = s64(draw.instance_offset),
+        .last_instance = s64(draw.instance_offset) + s64(num_instances) - 1,
+    };
+    if (!draw.is_indexed || num_vertices == 0) {
+        return bounds;
+    }
+
+    // The same index range BindIndexBuffer binds.
+    const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+    const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
+    const VAddr base_address = regs.index_base_address.Address<VAddr>();
+    const VAddr index_address = base_address + u64(draw.index_offset) * index_size;
+    const u32 num_bound = std::min(regs.num_indices, regs.max_index_size);
+    const u64 mapped_size =
+        base_address != 0 ? memory.ClampRangeSize(index_address, u64(num_bound) * index_size) : 0;
+    const u64 count = mapped_size / index_size;
+    // Indices past the bound range are not defined, and the guest copy of indices the GPU
+    // wrote is stale: the whole vertex range may be read then.
+    if (count < num_vertices || buffer_cache.IsRegionGpuModified(index_address, count * index_size)) {
+        return std::nullopt;
+    }
+
+    index_scratch.resize(count * index_size);
+    memory.CopySparseMemory(index_address, index_scratch.data(), index_scratch.size());
+    // Vulkan's restart index is all ones of the index type, and a restart fetches no vertex.
+    const bool restart = IsPrimitiveRestartEnabled();
+    const auto scan = [&]<typename T>() -> std::pair<s64, s64> {
+        const T* indices = reinterpret_cast<const T*>(index_scratch.data());
+        constexpr T restart_index = std::numeric_limits<T>::max();
+        T low = restart_index;
+        T high = 0;
+        bool fetches = false;
+        for (u64 i = 0; i < count; ++i) {
+            const T index = indices[i];
+            if (restart && index == restart_index) {
+                continue;
+            }
+            low = std::min(low, index);
+            high = std::max(high, index);
+            fetches = true;
+        }
+        if (!fetches) {
+            return {1, 0};
+        }
+        return {low, high};
+    };
+    const auto [low, high] = is_index16 ? scan.template operator()<u16>()
+                                        : scan.template operator()<u32>();
+    // vkCmdDrawIndexed's vertexOffset is signed.
+    const s64 vertex_offset = s32(draw.vertex_offset);
+    bounds.first_vertex = low + vertex_offset;
+    bounds.last_vertex = high + vertex_offset;
+    return bounds;
+}
+
+void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const DirectDraw* draw) {
     bb::common::frame_profile::Scope profile_vertex(
         bb::common::frame_profile::Part::vertex);
     const auto& regs = liverpool->regs;
@@ -503,10 +575,61 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         }
     }
 
+    // Ours (#531): the bytes of a merged range a direct draw fetches, as [begin, end).
+    std::optional<FetchBounds> bounds;
+    bool bounds_known = false;
+    const auto fetched_bytes = [&](const BufferRange& range, u64 size) -> std::pair<VAddr, VAddr> {
+        VAddr begin = range.base_address + size;
+        VAddr end = range.base_address;
+        for (size_t i = 0; i < guest_buffers.size(); ++i) {
+            const auto& buffer = guest_buffers[i];
+            if (buffer.base_address < range.base_address ||
+                buffer.base_address >= range.end_address || buffer.GetSize() == 0) {
+                continue;
+            }
+            const u64 stride = buffer.GetStride();
+            const u64 buffer_size = buffer.GetSize();
+            u64 first_byte = 0;
+            u64 end_byte = buffer_size;
+            if (stride != 0) {
+                const bool per_instance =
+                    bindings[i].inputRate == vk::VertexInputRate::eInstance;
+                const s64 first = std::max<s64>(
+                    per_instance ? bounds->first_instance : bounds->first_vertex, 0);
+                const s64 last = per_instance ? bounds->last_instance : bounds->last_vertex;
+                if (last < first) {
+                    continue;
+                }
+                // An attribute reads at most 16 bytes at index * stride.
+                first_byte = std::min(u64(first) * stride, buffer_size);
+                end_byte = std::min(u64(last) * stride + std::max<u64>(stride, 16), buffer_size);
+            }
+            if (first_byte < end_byte) {
+                begin = std::min(begin, buffer.base_address + first_byte);
+                end = std::max(end, buffer.base_address + end_byte);
+            }
+        }
+        end = std::min(end, range.base_address + size);
+        return {begin, std::max(begin, end)};
+    };
+
     // Map buffers for merged ranges
     for (auto& range : ranges_merged) {
         const u64 size = memory.ClampRangeSize(range.base_address, range.GetSize());
-        std::tie(range.buffer, range.offset) = buffer_cache.ObtainBuffer(range.base_address, size);
+        VAddr sync_begin = range.base_address;
+        VAddr sync_end = range.base_address + size;
+        if (draw && size > VideoCore::BufferCache::STREAM_THRESHOLD &&
+            buffer_cache.IsRegionCpuModified(range.base_address, size)) {
+            if (!bounds_known) {
+                bounds = GetFetchBounds(*draw);
+                bounds_known = true;
+            }
+            if (bounds) {
+                std::tie(sync_begin, sync_end) = fetched_bytes(range, size);
+            }
+        }
+        std::tie(range.buffer, range.offset) = buffer_cache.ObtainBufferSyncing(
+            range.base_address, size, sync_begin, u32(sync_end - sync_begin));
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         bound_buffers.emplace_back(range.buffer, range.offset, size,
                                    vk::AccessFlagBits2::eVertexAttributeRead);
@@ -1541,10 +1664,8 @@ void Rasterizer::UpdateDepthStencilState() const {
     }
 }
 
-void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+bool Rasterizer::IsPrimitiveRestartEnabled() const {
     const auto& regs = liverpool->regs;
-    auto& dynamic_state = scheduler.GetDynamicState();
-
     const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
         const auto topology = LiverpoolToVK::PrimitiveType(type);
         return topology == vk::PrimitiveTopology::ePointList ||
@@ -1559,10 +1680,16 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
                type == AmdGpu::PrimitiveType::QuadList || type == AmdGpu::PrimitiveType::RectList;
     };
 
-    const auto prim_restart =
-        (regs.enable_primitive_restart & 1) != 0 &&
-        (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
-        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
+    return (regs.enable_primitive_restart & 1) != 0 &&
+           (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
+           (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
+}
+
+void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+    const auto& regs = liverpool->regs;
+    auto& dynamic_state = scheduler.GetDynamicState();
+
+    const auto prim_restart = IsPrimitiveRestartEnabled();
     ASSERT_MSG(!is_indexed || !prim_restart || regs.primitive_restart_index == 0xFFFF ||
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");

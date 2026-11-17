@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Source: shadPS4 src/video_core/renderer_vulkan/vk_rasterizer.h @11557f2eb60b3b00712c8887c30852de7615d6df
-// Changed for bloodborne-linux, 2026-11-14
+// Changed for bloodborne-linux, 2026-11-17
 // License texts: third_party/shadps4/LICENSES/
 
 #pragma once
+
+#include <optional>
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -96,6 +98,8 @@ private:
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed) const;
+    // Ours (#531): split out of UpdatePrimitiveState for GetFetchBounds.
+    bool IsPrimitiveRestartEnabled() const;
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
@@ -106,7 +110,25 @@ private:
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const GraphicsPipeline* pipeline);
+    // Ours (#531): what a direct draw passes to vkCmdDraw(Indexed), so the vertex binding syncs
+    // only the vertices and instances the draw fetches. Indirect draws pass none.
+    struct DirectDraw {
+        bool is_indexed;
+        u32 index_offset;
+        u32 vertex_offset;
+        u32 instance_offset;
+    };
+    // Inclusive vertex and instance index bounds of a direct draw's attribute fetches.
+    struct FetchBounds {
+        s64 first_vertex;
+        s64 last_vertex;
+        s64 first_instance;
+        s64 last_instance;
+    };
+    std::optional<FetchBounds> GetFetchBounds(const DirectDraw& draw);
+
+    void BindVertexBuffers(const GraphicsPipeline* pipeline,
+                           const DirectDraw* draw = nullptr);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
     void ResetBindings(bool is_compute);
@@ -149,6 +171,7 @@ private:
     };
     std::vector<BoundBuffer> bound_buffers;
     std::vector<VideoCore::ImageId> bound_images;
+    std::vector<u8> index_scratch; // Ours (#531): a draw's indices, read for GetFetchBounds
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;

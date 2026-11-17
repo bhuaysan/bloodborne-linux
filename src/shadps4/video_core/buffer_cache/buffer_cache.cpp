@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Source: shadPS4 src/video_core/buffer_cache/buffer_cache.cpp @11557f2eb60b3b00712c8887c30852de7615d6df
-// Changed for bloodborne-linux, 2026-11-16
+// Changed for bloodborne-linux, 2026-11-17
 // License texts: third_party/shadps4/LICENSES/
 
 #include <algorithm>
@@ -280,6 +280,23 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+    }
+    return {arena, arena->Offset(device_addr)};
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferSyncing(VAddr device_addr, u32 size,
+                                                               VAddr sync_addr, u32 sync_size) {
+    if (size <= STREAM_THRESHOLD) {
+        return ObtainBuffer(device_addr, size);
+    }
+    ASSERT(sync_addr >= device_addr && sync_addr + sync_size <= device_addr + size);
+    bb::common::frame_profile::Scope profile_buffer(bb::common::frame_profile::Part::buffer);
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    EnsureResident(arena, first_block, last_block);
+    if (sync_size != 0) {
+        SynchronizeMemory(arena, sync_addr, sync_size, false, false);
     }
     return {arena, arena->Offset(device_addr)};
 }
