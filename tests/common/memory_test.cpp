@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -51,6 +52,14 @@ protected:
         ASSERT_EQ(::mmap(reinterpret_cast<void*>(start_), size_, PROT_READ | PROT_WRITE,
                          MAP_SHARED | MAP_FIXED, fd_, 0),
                   reinterpret_cast<void*>(start_));
+        // A kernel without transparent huge pages has no MADV_NOHUGEPAGE: nothing gets split.
+        void* const probe = ::mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(probe, MAP_FAILED);
+        const bool no_thp = ::madvise(probe, 4096, MADV_NOHUGEPAGE) != 0 && errno == EINVAL;
+        ::munmap(probe, 4096);
+        if (no_thp) {
+            GTEST_SKIP() << "no MADV_NOHUGEPAGE on this kernel";
+        }
     }
     void TearDown() override {
         if (reservation_ != MAP_FAILED) {
@@ -101,9 +110,11 @@ TEST_F(SplitMappingTest, NeighboursLineUp) {
     expect_split();
 }
 
+// Returns at once, also for a range that ends in the top piece of the address space.
 TEST(SplitMapping, EmptyAndWrappingRangesDoNothing) {
     bb::common::split_mapping(nullptr, 0);
     bb::common::split_mapping(reinterpret_cast<void*>(UINTPTR_MAX - 4095), 8192);
+    bb::common::split_mapping(reinterpret_cast<void*>(UINTPTR_MAX - 8191), 4096);
 }
 
 }  // namespace

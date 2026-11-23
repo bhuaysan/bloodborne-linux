@@ -12,7 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "common/log.hpp"
+#include "common/memory.hpp"
 #include "hle/hle.hpp"
 #include "hle/kernel/abi.hpp"
 #include "support/hle.hpp"
@@ -131,6 +134,46 @@ TEST(KernelVmem, MapAlignsToTheRequestedAlignment) {
     ASSERT_EQ(vmem::map(m, out), 0);
     EXPECT_EQ(out % 0x200000, 0U);
     EXPECT_EQ(vmem::unmap(out, page_size), 0);
+}
+
+// The host mappings (VMAs) that overlap [start, end), from /proc/self/maps.
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> host_vmas(std::uintptr_t start,
+                                                                  std::uintptr_t end) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> out;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::istringstream in(line);
+        std::uintptr_t low = 0, high = 0;
+        char dash = 0;
+        in >> std::hex >> low >> dash >> high;
+        if (low < end && high > start) {
+            out.emplace_back(low, high);
+        }
+    }
+    return out;
+}
+
+// A guest mapping is cut into host mappings of at most mapping_piece bytes (#792); a reservation
+// stays one, since it has no pages to walk.
+TEST(KernelVmem, MappingsAreCutIntoPiecesAndReservationsAreNot) {
+    using bb::common::mapping_piece;
+    const std::uint64_t length = 3 * mapping_piece;
+    vmem::Mapping m = anonymous(length / page_size);
+    m.alignment = mapping_piece;
+    std::uintptr_t out = 0;
+    ASSERT_EQ(vmem::map(m, out), 0);
+    const auto pieces = host_vmas(out, out + length);
+    EXPECT_EQ(pieces.size(), 3U);
+    for (const auto& [low, high] : pieces) {
+        EXPECT_LE(high - low, mapping_piece);
+    }
+    EXPECT_EQ(vmem::unmap(out, length), 0);
+
+    std::uintptr_t reserved = 0;
+    ASSERT_EQ(vmem::reserve(0, length, mapping_piece, reserved), 0);
+    EXPECT_EQ(host_vmas(reserved, reserved + length).size(), 1U);
+    EXPECT_EQ(vmem::unmap(reserved, length), 0);
 }
 
 TEST(KernelVmem, FixedMapNeverReplacesAMapping) {

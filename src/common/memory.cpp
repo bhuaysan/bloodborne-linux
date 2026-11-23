@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <system_error>
@@ -39,7 +40,9 @@ void protect(void* addr, std::size_t size, int prot, std::string_view context) {
 void split_mapping(void* addr, std::size_t size) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const std::uintptr_t end = start + size;
-    if (end <= start) {
+    // The top piece of the address space is never user memory; skipping it keeps the loop
+    // arithmetic from wrapping.
+    if (end <= start || end > UINTPTR_MAX - mapping_piece) {
         return;
     }
     // The odd pieces, counted from address 0, so that mappings split apart line up.
