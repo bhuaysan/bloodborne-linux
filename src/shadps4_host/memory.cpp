@@ -34,6 +34,7 @@
 #include "common/assert.h"
 #include "common/log.hpp"
 #include "common/logging/log.h"
+#include "common/memory.hpp"
 #include "hle/kernel/dmem.hpp"
 #include "hle/kernel/vmem.hpp"
 #include "shadps4_host/failure.hpp"
@@ -175,6 +176,7 @@ MemoryManager::MemoryManager() : observer{std::make_unique<Observer>(*this)} {
                                                      dmem::memfd_size, std::strerror(errno)));
     }
     impl.backing_base = static_cast<u8*>(base);
+    bb::common::split_mapping(base, dmem::memfd_size);  // #792: smaps_rollup readers
     if (!vmem::add_mapping_observer(observer.get())) {
         bb::common::log_fatal("shadps4", "guest memory: no free mapping observer slot");
     }

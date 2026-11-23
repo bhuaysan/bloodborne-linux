@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <format>
 #include <string>
@@ -32,6 +33,24 @@ void protect(void* addr, std::size_t size, int prot, std::string_view context) {
         throw std::system_error(
             err, std::generic_category(),
             std::format("{}mprotect of {:#x}..{:#x}", context, start, start + size));
+    }
+}
+
+void split_mapping(void* addr, std::size_t size) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const std::uintptr_t end = start + size;
+    if (end <= start) {
+        return;
+    }
+    // The odd pieces, counted from address 0, so that mappings split apart line up.
+    for (std::uintptr_t piece = start & ~(mapping_piece - 1); piece < end;
+         piece += mapping_piece) {
+        if ((piece / mapping_piece) % 2 == 0) {
+            continue;
+        }
+        const std::uintptr_t low = std::max(piece, start);
+        const std::uintptr_t high = std::min<std::uintptr_t>(piece + mapping_piece, end);
+        ::madvise(reinterpret_cast<void*>(low), high - low, MADV_NOHUGEPAGE);
     }
 }
 

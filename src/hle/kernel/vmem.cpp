@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/log.hpp"
+#include "common/memory.hpp"
 #include "hle/hle.hpp"
 #include "hle/kernel/abi.hpp"
 #include "hle/kernel/dmem.hpp"
@@ -427,6 +428,9 @@ int map_locked(const Mapping& m, int prot, bool reserved, std::uint64_t backing,
         return errno;
     }
     out = reinterpret_cast<std::uintptr_t>(at);
+    if (!reserved) {
+        common::split_mapping(at, m.length);
+    }
     table.insert_or_assign(out, Region{out, out + m.length, m.prot, m.flags, m.offset, m.name,
                                        reserved, backing});
     return 0;
